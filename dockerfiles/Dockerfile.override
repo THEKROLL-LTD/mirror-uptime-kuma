@@ -80,9 +80,16 @@
 # attacker-controlled input, so this is fixed rather than waived because a
 # stable toolchain exists, not because there was a runtime vector.
 # NODE_BASE digest refreshed the same day (same 22-bookworm-slim tag).
+# GOLANG_BASE bumped 2026-12-30 to 1.26.12-bookworm for the four Go stdlib CVEs
+# in issue #46: CVE-2026-97044 (net/http IDNA label DoS), -97048 and -97049
+# (Content-Type / Content-Disposition header parsing), -97053 (HTTPS proxy
+# information exposure). Fix floor and latest patch are both 1.26.12. Same
+# shape as before: localhost HTTP probe, no proxy, no attacker-controlled
+# input; fixed rather than waived because a stable toolchain exists.
+# NODE_BASE digest refreshed the same day (same 22-bookworm-slim tag).
 # Renovate (see renovate.json.example, pinDigests: true) bumps these.
-ARG NODE_BASE=node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee
-ARG GOLANG_BASE=golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0
+ARG NODE_BASE=node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
+ARG GOLANG_BASE=golang:1.26.12-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0
 
 # === Stage 1: healthcheck binary ============================================
 # Replaces upstream's docker/builder-go.dockerfile (golang:1-buster, EOL).
@@ -215,6 +222,76 @@ WORKDIR /app
 ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=1
 
 COPY --chown=node:node .npmrc package.json package-lock.json ./
+
+# LOCKFILE EXCEPTION (2026-12-30, issue #46): engine.io 6.6.11 -> 6.6.13 and
+# the ws nested under it 8.21.3 -> 8.23.1.
+#
+# Our rule is not to touch upstream's lockfile. This is a deliberate,
+# documented exception because these three findings sit in the inbound
+# Socket.IO listener, in front of authentication, on the same port as the
+# public status pages:
+#   CVE-2026-144306  memory exhaustion via chunked polling POST bodies
+#   CVE-2026-140009  memory exhaustion via unread Pong replies (ws)
+#   CVE-2026-137200  uncaught error on aborted upgrades. Upstream's
+#                    uncaughtException handler (server/server.js:2028) already
+#                    keeps the process alive; fixed along with the other two.
+# engine.io 6.6.13 is inside socket.io's own `~6.6.0` range, and both lock
+# entries below are copied verbatim from upstream's 2.5.X branch (commit
+# e5a336a), which has merged this bump but not released it yet.
+#
+# The script moves exactly these two entries. It is a no-op once upstream's
+# lockfile ships the fixed versions, and fails the build on any other pin.
+# It runs twice: `COPY . .` below restores the original lockfile, and
+# `npm prune` would otherwise downgrade both packages again.
+# REMOVE this block, the second run and the "PATCHED IN OVERRIDE" waivers in
+# .trivyignore with the first upstream tag that pins engine.io >= 6.6.13.
+COPY --chown=node:node <<'EOF' /tmp/patch-lock.js
+const fs = require("fs");
+const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+const pkgs = lock.packages;
+const EIO = "node_modules/engine.io";
+const WS = "node_modules/engine.io/node_modules/ws";
+const num = (v) => v.split(".").map(Number);
+const gte = (a, b) => {
+    const [x, y] = [num(a), num(b)];
+    for (let i = 0; i < 3; i++) {
+        if (x[i] !== y[i]) return x[i] > y[i];
+    }
+    return true;
+};
+if (process.argv.includes("--verify")) {
+    const installed = (dir) => JSON.parse(fs.readFileSync(`${dir}/package.json`, "utf8")).version;
+    const e = installed(EIO);
+    const w = installed(fs.existsSync(WS) ? WS : "node_modules/ws");
+    console.log(`patch-lock: installed engine.io ${e} / ws ${w}`);
+    process.exit(gte(e, "6.6.13") && gte(w, "8.23.0") ? 0 : 1);
+}
+const eio = pkgs[EIO];
+const ws = pkgs[WS] || pkgs["node_modules/ws"];
+if (gte(eio.version, "6.6.13") && gte(ws.version, "8.23.0")) {
+    console.log(`patch-lock: upstream already pins engine.io ${eio.version} / ws ${ws.version}, nothing to do. Remove this exception.`);
+    process.exit(0);
+}
+if (eio.version !== "6.6.11" || !pkgs[WS] || pkgs[WS].version !== "8.21.3") {
+    console.error(`patch-lock: unexpected upstream pin engine.io ${eio.version} / ws ${ws.version}, re-review the exception.`);
+    process.exit(1);
+}
+Object.assign(eio, {
+    version: "6.6.13",
+    resolved: "https://registry.npmjs.org/engine.io/-/engine.io-6.6.13.tgz",
+    integrity: "sha512-KoGsH77uceU1N1dyTEYgHTsEk9aEpwraBlzGtgph/OiCX5v3S27h/uwqKi8K2QLxWNoHDKWE/jW0bWbQrwwSmQ==",
+});
+eio.dependencies.ws = "^8.23.0";
+Object.assign(pkgs[WS], {
+    version: "8.23.1",
+    resolved: "https://registry.npmjs.org/ws/-/ws-8.23.1.tgz",
+    integrity: "sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==",
+});
+fs.writeFileSync("package-lock.json", JSON.stringify(lock, null, 4) + "\n");
+console.log("patch-lock: engine.io 6.6.11 -> 6.6.13, engine.io/ws 8.21.3 -> 8.23.1");
+EOF
+RUN node /tmp/patch-lock.js
+
 # Full install (incl. devDeps) so vite can run.
 RUN npm ci --no-audit --no-fund
 
@@ -222,10 +299,15 @@ COPY --chown=node:node . .
 
 # Run the frontend build, then prune to prod-only deps. `npm prune --omit=dev`
 # is faster than a fresh `npm ci --omit=dev` because most of node_modules is
-# already populated.
-RUN npm run build && \
+# already populated. patch-lock.js runs again because the COPY above brought
+# back upstream's lockfile (see LOCKFILE EXCEPTION). The last check reads the
+# INSTALLED versions: the matching CVE IDs are waived in .trivyignore, so the
+# scan would not notice if the patch silently stopped applying.
+RUN node /tmp/patch-lock.js && \
+    npm run build && \
     npm prune --omit=dev --no-audit --no-fund && \
-    rm -rf node_modules/.cache .npmrc
+    rm -rf node_modules/.cache .npmrc && \
+    node /tmp/patch-lock.js --verify
 
 COPY --chown=node:node --from=healthcheck-build /out/healthcheck ./extra/healthcheck
 

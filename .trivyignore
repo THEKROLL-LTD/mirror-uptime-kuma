@@ -4,15 +4,16 @@
 # reachable (or why the exposure is accepted), when to revisit. Cleared
 # waivers are deleted, not kept - git log has the history.
 #
-# Full rewrite 2026-11-17 against upstream 2.5.11 (issue #42). Every entry
-# below was re-verified against the 2.5.11 tree; everything that no longer
-# matches was removed. Default calendar revisit for everything: 2027-01.
+# Rewrite 2026-12-30 against upstream 2.5.13 (issue #46). Every entry below
+# was re-verified against the 2.5.13 tree; everything that no longer matches
+# was removed. Default calendar revisit for everything: 2027-02.
 #
 # Deployment assumptions the "REVERT IF" markers guard: no gRPC monitor, no
-# MSSQL monitor using Azure AD / Entra authentication, no Cloudflare Tunnel
-# monitor, dashboard not reachable from untrusted networks, and every
-# MySQL/MariaDB endpoint we connect to (monitor targets and the app's own
-# database) sits on our own trusted segment.
+# MongoDB monitor, no MSSQL monitor using Azure AD / Entra authentication, no
+# Cloudflare Tunnel monitor, dashboard not reachable from untrusted networks,
+# every MySQL/MariaDB/MSSQL endpoint we connect to (monitor targets and the
+# app's own database) sits on our own trusted segment, and the app database
+# does not run with sql_mode NO_BACKSLASH_ESCAPES.
 
 # ============================================================================
 # uptime-kuma npm deps. `npm ci` installs package-lock.json verbatim, so a
@@ -23,7 +24,8 @@
 
 # minimatch 9.0.3 ReDoS (HIGH, DoS). Needs an attacker-controlled glob
 # pattern. No require("glob") / require("minimatch") in server/, src/ or
-# extra/ at 2.5.11; the only consumers are transitive, on literal paths.
+# extra/ at 2.5.13; the only runtime consumer is redbean-node, which globs
+# its literal model directory.
 CVE-2026-26996
 CVE-2026-27903
 CVE-2026-27904
@@ -34,11 +36,15 @@ CVE-2025-64756
 
 # node-tar 6.2.1 - extraction path-traversal / hardlink / symlink family,
 # gzip-bomb DoS (59873, NVD CRITICAL, GHSA CVSS 7.5 A:H), tar.replace() loop
-# (59874) and long-path DoS (73566). Fix floor 7.5.21, a major jump from the
-# `~6.2.1` pin.
-# Re-verified at 2.5.11: the only require("tar") sites are
-# extra/download-dist.js:3 (install-time) and extra/release/lib.mjs:5
-# (release tooling). Neither is in the release image's runtime graph.
+# (59874), long-path DoS (73566), and the 2026-12 wave (1401xx / 1402xx:
+# PAX and NUL-byte header confusion, symlink escapes, memory-exhaustion DoS).
+# Fix floor 8.0.2, two majors above the `~6.2.1` pin.
+# All of them need an attacker-controlled archive to be parsed. Re-verified
+# at 2.5.13: the only imports of tar are extra/download-dist.js:3
+# (install-time) and extra/release/lib.mjs:5 (release tooling), neither of
+# which the server runs. The transitive consumer @louislam/sqlite3 (via
+# node-pre-gyp) does not load tar when the server requires it; checked in the
+# built image.
 # REVERT IF: a runtime require("tar") appears in server/.
 CVE-2026-23745
 CVE-2026-23950
@@ -49,6 +55,29 @@ CVE-2026-31802
 CVE-2026-59873
 CVE-2026-59874
 CVE-2026-73566
+CVE-2026-140118
+CVE-2026-140119
+CVE-2026-140229
+CVE-2026-140230
+CVE-2026-140231
+CVE-2026-140234
+CVE-2026-140236
+CVE-2026-140238
+CVE-2026-140239
+CVE-2026-140240
+CVE-2026-140244
+CVE-2026-140246
+CVE-2026-140247
+
+# cross-spawn 7.0.6 - argument / command injection through cmd.exe (137199
+# CRITICAL, 137197, 137198). Windows only per all three advisories; this image
+# is linux/amd64. In addition the only runtime path is foreground-child, used
+# solely by the glob CLI (glob/dist/esm/bin.mjs), which nothing spawns.
+# Fix 7.1.1 is already on upstream's 2.5.X branch.
+# REVERT IF: never for this image; remove when upstream ships 7.1.1.
+CVE-2026-137197
+CVE-2026-137198
+CVE-2026-137199
 
 # protobufjs 7.2.6 - RCE via crafted .proto (41242, CVSS 9.8) and the
 # follow-on family (44289, 44290, 44291, 44293, 48712). Fix floors up to
@@ -70,7 +99,7 @@ CVE-2026-48712
 #   101916 getAuthContext() treats an unauthorized peer certificate as
 #          authorized when the SERVER runs with requireClientCertificate=false
 # uptime-kuma uses grpc-js as a client only (server/monitor-types/grpc.js);
-# no grpc.Server is created anywhere at 2.5.11, so getAuthContext on a server
+# no grpc.Server is created anywhere at 2.5.13, so getAuthContext on a server
 # credential is never reached. 48069's client path needs a gRPC monitor
 # pointed at a hostile endpoint; we run none.
 # REVERT IF: a gRPC monitor is added (48069), or upstream starts a gRPC server.
@@ -85,20 +114,34 @@ CVE-2026-4800
 
 # jsonata 2.2.0 - arbitrary code execution via a crafted JSONata EXPRESSION
 # (77414, 77415, both CRITICAL). Fix 2.2.1, upstream pins exactly 2.2.0.
-# (77413 and 52746 cleared with the 2.2.0 bump and were removed.)
 # The attacker-controlled input is the expression itself, not the data it
-# evaluates. Every call site at 2.5.11 takes the expression from an
-# admin-configured monitor field:
-#   server/monitor-types/mongodb.js:27   jsonata(monitor.jsonPath)
-#   server/monitor-types/mqtt.js:79,106  jsonata(monitor.jsonPath)
-#   src/util.js:409,444                  jsonPath / jsonQueryExpression
-# All set through the authenticated EditMonitor UI. Only the probe RESPONSE
-# is untrusted, and evaluating data with an already-parsed expression is not
-# the vulnerable path.
+# evaluates. Every expression at 2.5.13 comes from an admin-configured
+# monitor field, set through the authenticated EditMonitor UI:
+#   server/monitor-types/mongodb.js:27       monitor.jsonPath
+#   server/monitor-types/mqtt.js:79,105      monitor.jsonPath
+#   server/jsonata-sandbox.js:76,123         jsonPath / fixed comparison
+#     (called from model/monitor.js:718, snmp.js:69, globalping.js:418)
+# Only the probe RESPONSE is untrusted, and evaluating data with an
+# already-parsed expression is not the vulnerable path.
+# New in 2.5.13: upstream runs every evaluation in a separate vm context with
+# code generation disabled (server/jsonata-sandbox.js:40). Extra depth, not
+# the reason for this waiver - node:vm is not a security boundary.
 # REVERT IF: an expression ever becomes derivable from probe output, an API
 # payload, or any unauthenticated input. Re-grep the call sites on each bump.
 CVE-2026-77414
 CVE-2026-77415
+
+# mongodb 4.17.2 - SRV host validation can be bypassed, so a forged DNS SRV
+# answer redirects the connection, credentials included, to a foreign host
+# (CRITICAL, C:H/I:H, no code execution). Fix 7.8.0, three majors above the
+# `~4.17.2` pin.
+# Only mongodb+srv:// connection strings are affected. The single call site is
+# server/monitor-types/mongodb.js:57, with an admin-configured string. We run
+# no MongoDB monitor (confirmed by Sven, 2026-12-30), so the driver never
+# connects anywhere.
+# REVERT IF: a MongoDB monitor with a mongodb+srv:// string is added. Plain
+# mongodb:// is not affected.
+CVE-2026-126837
 
 # nodemailer 7.0.13 - four findings, all outside the `~7.0.13` pin (fix
 # floors 8.0.8 to 10.0.6, several majors out):
@@ -121,26 +164,6 @@ CVE-2026-82662
 GHSA-2x7j-588g-ccc2
 GHSA-v53p-9fqp-m79j
 
-# liquidjs 10.26.0 - three template-author DoS bugs, fixes 10.27.1 / 10.27.2,
-# outside the `~10.26.0` pin:
-#   55575  `pop` filter skips memoryLimit accounting
-#   61556  infinite loop in `strip_html`
-#   69222  `join` / `array_to_sentence_string` undercount memory and can
-#          crash the process
-# The only Liquid engine is server/notification-providers/
-# notification-provider.js:76, rendering notification templates. uptime-kuma
-# sets no memoryLimit/renderLimit at all (so 55575 has no budget to bypass),
-# and none of strip_html, join or array_to_sentence_string appears in any
-# shipped template (grepped across 2.5.11). Reaching any of them needs an
-# admin to hand-write the filter into a custom template; the ceiling is then
-# a stalled or crashed notification path - no code execution, no data
-# exposure.
-# REVERT IF: one of these filters appears in a shipped template, or upstream
-# starts setting a liquidjs memoryLimit.
-CVE-2026-55575
-CVE-2026-61556
-CVE-2026-69222
-
 # axios 0.32.0 - two prototype-pollution gadgets, fixes 0.33.0 / 0.34.0,
 # outside the `~0.32.0` pin. axios IS the HTTP-monitor and notification
 # engine, so both rest on the exploit precondition, not on the library being
@@ -148,7 +171,7 @@ CVE-2026-69222
 #   67320 (= GHSA-gcfj-64vw-6mp9) the Node adapter reads config.proxy off a
 #         polluted Object.prototype. Needs a request interceptor returning a
 #         plain-object clone; there is still no interceptors.request.use in
-#         server/, src/ or extra/ at 2.5.11. Proxying uses explicit agents
+#         server/, src/ or extra/ at 2.5.13. Proxying uses explicit agents
 #         from server/proxy.js, never config.proxy.
 #   101909 toFormData honours inherited serialization options. This path IS
 #         live (sms-planet.js and goalert.js post multipart/form-data through
@@ -161,12 +184,56 @@ CVE-2026-69222
 CVE-2026-67320
 CVE-2026-101909
 
-# ws 8.19.0 - memory-exhaustion DoS from small WebSocket fragments (HIGH).
-# Fix 8.21.0. Only the top-level `ws@~8.19.0` pin is affected; its only call
-# site is server/monitor-types/websocket-upgrade.js, an OUTBOUND client
-# toward an operator-configured probe target. No server-side ws listener.
-# REVERT IF: ws is used to accept inbound connections.
+# ws 8.19.0 (top-level `ws@~8.19.0`) - memory-exhaustion DoS from small
+# WebSocket fragments (48779, fix 8.21.0) and from unread Pong replies
+# (140009, fix 8.23.0). The only call site of this copy is
+# server/monitor-types/websocket-upgrade.js:127, an OUTBOUND client toward an
+# operator-configured probe target. A hostile target could at worst exhaust
+# this instance's memory.
+# 140009 also matches ws 8.21.3 nested in engine.io-client (only used by the
+# extra/reset-password.js CLI) and in socket.io-adapter (only calls
+# WebSocket.Sender.frame, never opens a socket). The copy that DOES accept
+# inbound connections is the one in engine.io - see the next block.
+# REVERT IF: a websocket-upgrade monitor points at an untrusted host, or ws is
+# used to accept inbound connections outside engine.io.
 CVE-2026-48779
+CVE-2026-140009
+
+# PATCHED IN OVERRIDE, not accepted: engine.io 6.6.11 (and its nested ws, ID
+# 140009 above) - unauthenticated DoS against the Socket.IO listener.
+#   137200  uncaught error on aborted upgrade requests, fix 6.6.12
+#   144306  memory exhaustion via chunked polling POST bodies, fix 6.6.13
+# dockerfiles/Dockerfile.override ("LOCKFILE EXCEPTION") installs engine.io
+# 6.6.13 with ws 8.23.1 and fails the build if the installed versions are
+# older. The image scan no longer reports these two; the fs scan still does,
+# because it reads upstream's unpatched package-lock.json.
+# REMOVE together with the override block at the first upstream tag that pins
+# engine.io >= 6.6.13 (already merged on upstream's 2.5.X branch).
+CVE-2026-137200
+CVE-2026-144306
+
+# parse5 7.3.0 - uncaught RangeError on two consecutive low surrogates (DoS).
+# Fix 8.1.1, outside cheerio's `^7.1.2` range.
+# domutils 3.2.2 - memory exhaustion in getFeed() (145164) and quadratic
+# removeSubsets() (145165). Fix 4.1.0, outside cheerio's `^3.1.0` range.
+# Both are reached only through cheerio, whose single call site is
+# server/model/status_page.js:161: it parses our own built dist/index.html and
+# appends tags built from admin-configured status page settings. Probe
+# responses are never parsed as HTML. The preload JSON goes through jsesc,
+# which escapes surrogates to ASCII. getFeed() has no caller in the app.
+# REVERT IF: cheerio is ever fed a probe response or other untrusted HTML.
+CVE-2026-133245
+CVE-2026-145164
+CVE-2026-145165
+
+# tedious 19.2.2 - a malicious SQL Server can send ENVCHANGE PACKET_SIZE <= 8
+# during login and hang the event loop (DoS only). Fix 20.4.1, outside
+# mssql's `^19.0.0` range.
+# Outbound only: server/monitor-types/mssql.js:70,98 connects to
+# operator-configured endpoints. Accepted on trust boundary, like mysql2
+# below: any MSSQL endpoint we monitor sits on our own segment.
+# REVERT IF: an MSSQL monitor is pointed outside our trusted segment.
+CVE-2026-150442
 
 # @azure/msal-node 5.6.0 (via mssql -> tedious -> @azure/identity) - origin
 # validation error in the authorization-code flow can disclose parameters to
@@ -185,7 +252,7 @@ CVE-2026-109461
 # outside the `~3.11.5` pin; upstream lockfile refresh only.
 # Honest exposure - this is a confidentiality bug with a real path, accepted
 # on trust boundary rather than on the code being unused. Call sites at
-# 2.5.11: embedded-mariadb.js (local unix socket), setup-database.js
+# 2.5.13: embedded-mariadb.js (local unix socket), setup-database.js
 # (one-time wizard), database.js (app DB), monitor-types/mysql.js (arbitrary
 # operator-configured endpoint - the one that matters).
 # Accepted because every MySQL/MariaDB endpoint this instance talks to is on
@@ -197,17 +264,23 @@ CVE-2026-109461
 # before adding any MySQL monitor.
 GHSA-3f6p-5ww8-9rcr
 
-# ============================================================================
-# cloudflared (installed from Cloudflare's apt repo, 2026.11.0 at this
-# rewrite). Idle unless a Cloudflare Tunnel monitor is configured; we
-# configure none. We cannot bump what it vendors without Cloudflare
-# rebuilding the .deb. All earlier cloudflared waivers (Go stdlib waves,
-# x/crypto/ssh, grpc-go) cleared with 2026.11.0 and were removed.
-# ============================================================================
+# mysql2 3.11.5 - SQL injection through `?` placeholders when the server runs
+# with sql_mode NO_BACKSLASH_ESCAPES (HIGH, C:H/I:H). Fix 3.25.0, outside the
+# `~3.11.5` pin.
+# Honest exposure - with a MariaDB app database this path is live: knex binds
+# every value client-side through connection.query(), including input that
+# arrives before login. What makes it unexploitable is the server setting
+# alone. NO_BACKSLASH_ESCAPES is off by default in MySQL and MariaDB, the
+# embedded MariaDB is started without any sql_mode (server/embedded-mariadb.js
+# :129-134), and nothing in server/ or db/ sets one. SQLite installs do not
+# use mysql2 for the app database at all. The MySQL monitor passes a fixed
+# admin query without placeholders (monitor-types/mysql.js:82,121).
+# REVERT IF: the app database is an external MySQL/MariaDB with
+# NO_BACKSLASH_ESCAPES in its sql_mode (check: SELECT @@GLOBAL.sql_mode).
+CVE-2026-139877
 
-# golang.org/x/net v0.61.0 - x/net/html DoS via crafted HTML input (HIGH).
-# Fix 0.62.0. cloudflared does not parse HTML in any path we could reach, and
-# the binary is never executed here (no tunnel, no ingress config).
-# Our own healthcheck binary is stdlib-only and does not carry x/net.
-# REVERT IF: a Cloudflare Tunnel monitor is configured.
-CVE-2026-78661
+# ============================================================================
+# cloudflared (installed from Cloudflare's apt repo): no waivers. 2026.12.2
+# carries no fixable CRITICAL/HIGH finding; the x/net entry (78661) cleared
+# with it.
+# ============================================================================
